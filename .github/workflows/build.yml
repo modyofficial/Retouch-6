@@ -1,0 +1,63 @@
+name: Build MIX RETOUCH APK
+
+on:
+  push:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install NDK & CMake
+        run: |
+          sdkmanager "ndk;26.1.10909125" "cmake;3.22.1"
+
+      - name: Auto-Download Heavy On-Device AI Models (Zero Manual Setup)
+        run: |
+          mkdir -p app/src/main/assets/models
+          echo "1/4 Downloading MediaPipe Face Landmarker (478 3D Landmarks)..."
+          curl -fSL -o app/src/main/assets/models/face_landmarker.task \
+            "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task" || true
+
+          echo "2/4 Downloading BiSeNet Face Parsing ONNX..."
+          curl -fSL -o app/src/main/assets/models/bisenet_face_parsing.onnx \
+            "https://github.com/Yakhyo/face-parsing/releases/download/v0.0.1/resnet34.onnx" || true
+
+          echo "3/4 Downloading Depth Anything V2 Small ONNX..."
+          curl -fSL -o app/src/main/assets/models/depth_anything_v2.onnx \
+            "https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/main/onnx/model_quantized.onnx" || true
+
+          echo "4/4 Downloading MODNet portrait matting (Apache-2.0)..."
+          curl -fSL -o app/src/main/assets/models/modnet.onnx \
+            "https://huggingface.co/Xenova/modnet/resolve/main/onnx/model.onnx"
+
+          ls -lh app/src/main/assets/models/
+
+      - name: Generate Gradle Wrapper if missing
+        run: |
+          if [ ! -f ./gradlew ]; then
+            gradle wrapper --gradle-version 8.7
+          fi
+          chmod +x ./gradlew
+
+      - name: Build Debug APK
+        run: ./gradlew assembleDebug --stacktrace
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MIX-RETOUCH-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
