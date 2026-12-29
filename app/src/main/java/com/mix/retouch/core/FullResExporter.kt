@@ -22,8 +22,15 @@ data class ExportSettings(
     val hairAmount: Float,
     val bokehAperture: Float,
     val detailsAmount: Float,
-    val selectedFilter: ProFilter?
+    val selectedFilter: ProFilter?,
+    val blur: BlurSettings? = null,
+    val pro: FloatArray? = null,
+    val grade: Grade? = null,
+    val dots: List<Dot> = emptyList(),
+    val regions: Regions? = null
 )
+
+class BlurSettings(val params: FloatArray, val brush: ByteArray?, val bw: Int, val bh: Int)
 
 object FullResExporter {
 
@@ -38,6 +45,11 @@ object FullResExporter {
         val working = fullBitmap.copy(Bitmap.Config.ARGB_8888, true)
 
         val masks = aiPipeline.generateAllMasks(working)
+        val needsAi = settings.pro != null || settings.regions?.let { it.circles.size + it.strokes.size > 0 } == true
+        val ai = if (needsAi) aiPipeline.skinAi(working) else null
+        settings.pro?.let { p ->
+            NativeRetouchEngine.nativeProRetouch(working, masks.skinMask, masks.eyesMask, masks.lipsMask, masks.hairMask, ai?.heal, ai?.blend, p)
+        }
         val depthMap = if (settings.bokehAperture > 0.01f) {
             aiPipeline.generateDepthMap(working)
         } else {
@@ -47,6 +59,7 @@ object FullResExporter {
         if (settings.retouchStrength > 0.01f) {
             NativeRetouchEngine.nativeFrequencySeparation(working, masks.skinMask, settings.retouchStrength)
         }
+        settings.regions?.render(working, masks, ai?.heal)
         if (settings.eyesAmount > 0.01f) {
             NativeRetouchEngine.nativeApplyEyesPop(working, masks.eyesMask, settings.eyesAmount)
         }
@@ -60,8 +73,9 @@ object FullResExporter {
             NativeRetouchEngine.nativeHighPassDetails(working, settings.detailsAmount)
         }
         if (settings.bokehAperture > 0.01f) {
-            NativeRetouchEngine.nativeDepthBokeh(working, depthMap, settings.bokehAperture, 1.0f)
+            settings.blur?.let { NativeRetouchEngine.nativeLensBlur(working, depthMap, it.brush, it.bw, it.bh, it.params) }
         }
+        settings.grade?.render(context, working)
         settings.selectedFilter?.let { filter ->
             val canvas = Canvas(working)
             val paint = Paint().apply {
@@ -70,9 +84,11 @@ object FullResExporter {
             canvas.drawBitmap(working, 0f, 0f, paint)
         }
 
+        applyDots(working, settings.dots)
         val savedUri = saveBitmapToGallery(context, working, filePrefix)
         if (working != fullBitmap) working.recycle()
         fullBitmap.recycle()
+        aiPipeline.release()
         savedUri
     }
 

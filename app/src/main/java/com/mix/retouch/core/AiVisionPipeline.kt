@@ -1,5 +1,8 @@
 package com.mix.retouch.core
 
+import org.tensorflow.lite.Interpreter
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
@@ -10,6 +13,8 @@ import com.google.mediapipe.tasks.core.BaseOptions
 import com.google.mediapipe.tasks.vision.core.RunningMode
 import com.google.mediapipe.tasks.vision.facelandmarker.FaceLandmarker
 import java.nio.FloatBuffer
+import com.google.mediapipe.tasks.vision.handlandmarker.HandLandmarker
+import com.google.mediapipe.tasks.components.containers.NormalizedLandmark
 import kotlin.math.max
 import kotlin.math.min
 
@@ -21,33 +26,133 @@ data class FaceMasks(
     val personIsolationMask: ByteArray
 )
 
+class SkinAi(val blend: ByteArray, val heal: ByteArray)
+
 class AiVisionPipeline(private val context: Context) {
 
     private var faceLandmarker: FaceLandmarker? = null
-    private var ortEnv: OrtEnvironment? = null
-    private var bisenetSession: OrtSession? = null
-    private var depthSession: OrtSession? = null
-    private var modnetSession: OrtSession? = null
+    private val ortEnv: OrtEnvironment? = runCatching { OrtEnvironment.getEnvironment() }.getOrNull()
+    private val cache = HashMap<String, OrtSession?>()
+    private val ok = HashSet<String>()
+    private fun session(n: String) = cache.getOrPut(n) { load(n)?.also { ok.add(n) } }
+    private val bisenetSession get() = session("bisenet_face_parsing.onnx")
+    private val depthSession get() = session("depth_fp32.onnx")
+    private val ormbgSession get() = session("ormbg.onnx")
+    private val modnetSession get() = session("modnet.onnx")
+
+    // Frees hundreds of MB, so Android is far less likely to kill the app in the background
+    @Synchronized fun release() {
+        cache.values.forEach { runCatching { it?.close() } }
+        cache.clear()
+    }
+
+    private val handLandmarker by lazy {
+        runCatching {
+            HandLandmarker.createFromOptions(context, HandLandmarker.HandLandmarkerOptions.builder()
+                .setBaseOptions(BaseOptions.builder().setModelAssetPath("models/hand_landmarker.task").build())
+                .setRunningMode(RunningMode.IMAGE).setNumHands(4).setMinHandDetectionConfidence(0.3f).build())
+        }.getOrNull()
+    }
+
+    @Synchronized fun circles(b: Bitmap): List<Spot> {
+        val image = BitmapImageBuilder(b).build()
+        val faces = runCatching { faceLandmarker?.detect(image)?.faceLandmarks() }.getOrNull().orEmpty()
+        val hands = runCatching { handLandmarker?.detect(image)?.landmarks() }.getOrNull().orEmpty()
+        fun circle(p: List<NormalizedLandmark>, kind: Float, grow: Float): Spot {
+            val xs = p.map { it.x() * b.width }
+            val ys = p.map { it.y() * b.height }
+            return Spot((xs.min() + xs.max()) / 2 / b.width, (ys.min() + ys.max()) / 2 / b.height,
+                max(xs.max() - xs.min(), ys.max() - ys.min()) * grow / min(b.width, b.height), kind)
+        }
+        return faces.map { circle(it, 0f, .55f) } + hands.map { circle(it, 1f, .65f) }
+    }
+
+    // ABPN (Alibaba DAMO, Apache-2.0): learned dodge-and-burn blend layer + blemish detector
+    private val smoothNet by lazy { tfl("skin_smooth.tflite") }
+    private val blemishNet by lazy { tfl("skin_blemish.tflite") }
+
+    private fun tfl(name: String): Interpreter? = runCatching {
+        val bytes = context.assets.open("models/$name").use { it.readBytes() }
+        val buf = ByteBuffer.allocateDirect(bytes.size).order(ByteOrder.nativeOrder())
+        buf.put(bytes)
+        buf.rewind()
+        Interpreter(buf, Interpreter.Options().setNumThreads(4))
+    }.getOrNull()
+
+    private fun tflRun(net: Interpreter, src: Bitmap, n: Int, ch: Int): FloatArray {
+        val px = IntArray(n * n)
+        Bitmap.createScaledBitmap(src, n, n, true).getPixels(px, 0, n, 0, 0, n, n)
+        val input = ByteBuffer.allocateDirect(n * n * 12).order(ByteOrder.nativeOrder())
+        for (p in px) {
+            input.putFloat((p shr 16 and 0xFF) / 255f)
+            input.putFloat((p shr 8 and 0xFF) / 255f)
+            input.putFloat((p and 0xFF) / 255f)
+        }
+        input.rewind()
+        val output = ByteBuffer.allocateDirect(n * n * ch * 4).order(ByteOrder.nativeOrder())
+        net.run(input, output)
+        output.rewind()
+        return FloatArray(n * n * ch).also { output.asFloatBuffer().get(it) }
+    }
+
+    private fun sample(a: FloatArray, n: Int, ch: Int, c: Int, x: Float, y: Float): Float {
+        val x0 = x.toInt()
+        val y0 = y.toInt()
+        val x1 = min(x0 + 1, n - 1)
+        val y1 = min(y0 + 1, n - 1)
+        val u = x - x0
+        val v = y - y0
+        return (a[(y0 * n + x0) * ch + c] * (1 - u) + a[(y0 * n + x1) * ch + c] * u) * (1 - v) +
+            (a[(y1 * n + x0) * ch + c] * (1 - u) + a[(y1 * n + x1) * ch + c] * u) * v
+    }
+
+    @Synchronized
+    fun skinAi(bitmap: Bitmap): SkinAi? = runCatching {
+        val smooth = smoothNet!!
+        val detect = blemishNet!!
+        val w = bitmap.width
+        val h = bitmap.height
+        val faces = faceLandmarker?.detect(BitmapImageBuilder(bitmap).build())?.faceLandmarks().orEmpty()
+        val blend = ByteArray(w * h * 3) { 128.toByte() }
+        val heal = ByteArray(w * h)
+        for (face in faces) {
+            val xs = face.map { it.x() * w }
+            val ys = face.map { it.y() * h }
+            val side = (max(xs.max() - xs.min(), ys.max() - ys.min()) * 1.5f).toInt().coerceIn(16, min(w, h))
+            val l = ((xs.max() + xs.min() - side) / 2).toInt().coerceIn(0, w - side)
+            val t = ((ys.max() + ys.min() - side) / 2).toInt().coerceIn(0, h - side)
+            val crop = Bitmap.createBitmap(bitmap, l, t, side, side)
+            val mg = tflRun(smooth, crop, 512, 3)
+            val spot = tflRun(detect, crop, 768, 1)
+            for (y in 0 until side) for (x in 0 until side) {
+                val edge = min(1f, min(min(x, side - 1 - x), min(y, side - 1 - y)) / (side * 0.08f))
+                val i = (t + y) * w + l + x
+                for (c in 0..2) {
+                    val m = sample(mg, 512, 3, c, x * 511f / side, y * 511f / side)
+                    blend[i * 3 + c] = ((0.5f + (m - 0.5f) * edge).coerceIn(0f, 1f) * 255).toInt().toByte()
+                }
+                val s = sample(spot, 768, 1, 0, x * 767f / side, y * 767f / side)
+                heal[i] = (((s - 0.35f) * 3f).coerceIn(0f, 1f) * edge * 255).toInt().toByte()
+            }
+        }
+        SkinAi(blend, heal)
+    }.getOrNull()
+
+    val status: String get() = if (ok.isEmpty()) "" else "AI: Cutout ${mark("ormbg.onnx" in ok || "modnet.onnx" in ok)}  Depth ${mark("depth_fp32.onnx" in ok)}  Face ${mark("bisenet_face_parsing.onnx" in ok)}  Retouch ${mark(smoothNet != null && blemishNet != null)}"
+    private fun mark(x: Boolean) = if (x) "✓" else "✗"
+
+    // Load from a file: big models overflow the Java heap as byte arrays
+    private fun load(name: String): OrtSession? = runCatching {
+        val f = java.io.File(context.filesDir, name)
+        if (!f.exists()) {
+            val tmp = java.io.File(f.path + ".tmp")
+            context.assets.open("models/$name").use { i -> tmp.outputStream().use { i.copyTo(it) } }
+            tmp.renameTo(f)
+        }
+        ortEnv!!.createSession(f.path, OrtSession.SessionOptions().apply { setIntraOpNumThreads(4) })
+    }.getOrNull()
 
     init {
-        runCatching {
-            context.assets.open("models/modnet.onnx").use {
-                modnetSession = OrtEnvironment.getEnvironment().createSession(it.readBytes())
-            }
-        }
-        runCatching {
-            ortEnv = OrtEnvironment.getEnvironment()
-            val options = OrtSession.SessionOptions().apply { setIntraOpNumThreads(4) }
-            context.assets.open("models/bisenet_face_parsing.onnx").use {
-                bisenetSession = ortEnv?.createSession(it.readBytes(), options)
-            }
-        }
-        runCatching {
-            val options = OrtSession.SessionOptions().apply { setIntraOpNumThreads(4) }
-            context.assets.open("models/depth_anything_v2.onnx").use {
-                depthSession = ortEnv?.createSession(it.readBytes(), options)
-            }
-        }
         runCatching {
             val baseOptions = BaseOptions.builder()
                 .setModelAssetPath("models/face_landmarker.task")
@@ -62,6 +167,7 @@ class AiVisionPipeline(private val context: Context) {
         }
     }
 
+    @Synchronized
     fun generateAllMasks(bitmap: Bitmap): FaceMasks {
         val w = bitmap.width
         val h = bitmap.height
@@ -82,10 +188,11 @@ class AiVisionPipeline(private val context: Context) {
                     1, 7, 8, 10, 14 -> { skinMask[i] = 240.toByte(); personIsolationMask[i] = 255.toByte() }
                     4, 5 -> { eyesMask[i] = 240.toByte(); personIsolationMask[i] = 255.toByte() }
                     12, 13 -> { lipsMask[i] = 240.toByte(); personIsolationMask[i] = 255.toByte() }
-                    17 -> { hairMask[i] = 250.toByte(); personIsolationMask[i] = 255.toByte() }
+                    2, 3, 17 -> { hairMask[i] = 250.toByte(); personIsolationMask[i] = 255.toByte() }
                     in 2..18 -> personIsolationMask[i] = 240.toByte()
                 }
             }
+            addBodySkin(bitmap, bisenetParsed, skinMask)
             return FaceMasks(skinMask, eyesMask, lipsMask, hairMask, personIsolationMask)
         }
 
@@ -162,37 +269,68 @@ class AiVisionPipeline(private val context: Context) {
         return FaceMasks(skinMask, eyesMask, lipsMask, hairMask, personIsolationMask)
     }
 
+    // Neck, arms, hands: person pixels whose chroma matches this face's skin
+    private fun addBodySkin(b: Bitmap, parsed: ByteArray, skin: ByteArray) {
+        val person = runCatching { matte(b) }.getOrNull() ?: return
+        val px = IntArray(b.width * b.height).also { b.getPixels(it, 0, b.width, 0, 0, b.width, b.height) }
+        fun cb(p: Int) = -0.169f * (p shr 16 and 255) - 0.331f * (p shr 8 and 255) + 0.5f * (p and 255)
+        fun cr(p: Int) = 0.5f * (p shr 16 and 255) - 0.419f * (p shr 8 and 255) - 0.081f * (p and 255)
+        var u = 0.0; var v = 0.0; var n = 0
+        for (i in px.indices) if (parsed[i].toInt() == 1) { u += cb(px[i]); v += cr(px[i]); n++ }
+        if (n == 0) return
+        for (i in px.indices) if (parsed[i].toInt() == 0 && (person[i].toInt() and 255) > 160 &&
+            kotlin.math.abs(cb(px[i]) - u / n) < 10 && kotlin.math.abs(cr(px[i]) - v / n) < 9) skin[i] = 210.toByte()
+    }
+
+    // Sharp = the person plus anything at torso distance or closer (laptop, bag).
+    // Blur grows with how far a pixel sits behind that plane.
+    @Synchronized
     fun generateDepthMap(bitmap: Bitmap): ByteArray {
         val w = bitmap.width
         val h = bitmap.height
-        val matte = runCatching { matte(bitmap) }.getOrNull()
+        val person = runCatching { matte(bitmap) }.getOrNull()
             ?.takeIf { m -> m.count { (it.toInt() and 0xFF) > 128 } > w * h / 50 }
         val depth = runCatching {
             val d = (infer(depthSession!!, bitmap, 518, IMEAN, ISTD) as Array<Array<FloatArray>>)[0]
             val lo = d.minOf { it.min() }
             val range = (d.maxOf { it.max() } - lo).coerceAtLeast(1e-5f)
-            ByteArray(w * h) { ((d[(it / w) * 518 / h][(it % w) * 518 / w] - lo) / range * 255f).toInt().toByte() }
-        }.getOrNull()
-        val fg = matte ?: if (depth != null) return depth else generateAllMasks(bitmap).personIsolationMask
+            FloatArray(518 * 518) { (d[it / 518][it % 518] - lo) / range }
+        }.getOrNull() ?: return person ?: generateAllMasks(bitmap).personIsolationMask
+        fun at(i: Int) = sample(depth, 518, 1, 0, (i % w) * 517f / w, (i / w) * 517f / h)
+        if (person == null) return ByteArray(w * h) { (at(it) * 255).toInt().toByte() }
+        val hist = IntArray(256)
+        var n = 0
+        for (i in 0 until w * h) if ((person[i].toInt() and 0xFF) > 200) {
+            hist[(at(i) * 255).toInt().coerceIn(0, 255)]++
+            n++
+        }
+        var p = 0
+        var seen = hist[0]
+        while (p < 255 && seen < n * 0.3f) seen += hist[++p]
+        val near = p / 255f - 0.05f
         return ByteArray(w * h) {
-            val a = fg[it].toInt() and 0xFF
-            val d = depth?.let { m -> m[it].toInt() and 0xFF } ?: 0
-            (a + d * (255 - a) * 4 / 1275).toByte()
+            val behind = ((near - at(it)) / 0.22f).coerceIn(0f, 1f)
+            max(((1f - behind) * 255).toInt(), person[it].toInt() and 0xFF).toByte()
         }
     }
 
-    // MODNet portrait matting: soft hair-level alpha
-    private fun matte(bitmap: Bitmap): ByteArray? {
-        val s = modnetSession ?: return null
-        val a = (infer(s, bitmap, 512, HALF, HALF) as Array<Array<Array<FloatArray>>>)[0][0]
-        val small = Bitmap.createBitmap(
-            IntArray(512 * 512) { (a[it / 512][it % 512].coerceIn(0f, 1f) * 255).toInt() or (0xFF shl 24) },
-            512, 512, Bitmap.Config.ARGB_8888)
-        val w = bitmap.width
-        val h = bitmap.height
-        val px = IntArray(w * h)
-        Bitmap.createScaledBitmap(small, w, h, true).getPixels(px, 0, w, 0, 0, w, h)
-        return ByteArray(px.size) { px[it].toByte() }
+    // ormbg at 1024px first, MODNet as fallback
+    private fun matte(bitmap: Bitmap): ByteArray? =
+        alpha(ormbgSession, bitmap, 1024, floatArrayOf(0f, 0f, 0f), floatArrayOf(1f, 1f, 1f))
+            ?: alpha(modnetSession, bitmap, 512, HALF, HALF)
+
+    private fun alpha(s: OrtSession?, bitmap: Bitmap, n: Int, mean: FloatArray, std: FloatArray): ByteArray? = s?.let {
+        runCatching {
+            val a = (infer(it, bitmap, n, mean, std) as Array<Array<Array<FloatArray>>>)[0][0]
+            val small = Bitmap.createBitmap(
+                IntArray(n * n) { i -> (a[i / n][i % n].coerceIn(0f, 1f) * 255).toInt() or (0xFF shl 24) },
+                n, n, Bitmap.Config.ARGB_8888)
+            val w = bitmap.width
+            val h = bitmap.height
+            val px = IntArray(w * h)
+            Bitmap.createScaledBitmap(small, w, h, true).getPixels(px, 0, w, 0, 0, w, h)
+            ByteArray(px.size) { i -> px[i].toByte() }
+        }.getOrNull()
     }
 
     private fun infer(s: OrtSession, src: Bitmap, size: Int, mean: FloatArray, std: FloatArray): Any {

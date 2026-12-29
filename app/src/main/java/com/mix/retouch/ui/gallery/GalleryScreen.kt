@@ -1,6 +1,7 @@
 package com.mix.retouch.ui.gallery
 
 import android.net.Uri
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.foundation.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Icon
@@ -26,17 +27,18 @@ import androidx.compose.ui.unit.sp
 
 // System photo picker: no storage permission needed
 @Composable
-fun GalleryScreen(onImageSelected: (Uri) -> Unit) {
+fun GalleryScreen(resume: (() -> Unit)? = null, onImageSelected: (Uri) -> Unit) {
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) {
         it?.let(onImageSelected)
     }
     Box(Modifier.fillMaxSize().background(Bg)) {
-        Image(painterResource(R.drawable.hero), null,
-            Modifier.align(Alignment.TopCenter).statusBarsPadding().fillMaxWidth().aspectRatio(1f))
+        // Full frame at the video's own 4:3 shape, above the photo picker button
+        LoopingVideo("intro.mp4", 4f / 3f, Modifier.align(Alignment.Center).fillMaxWidth().aspectRatio(4f / 3f))
         Column(Modifier.align(Alignment.BottomStart).navigationBarsPadding().padding(24.dp)) {
-            Text("Retouch", fontFamily = Display, fontSize = 56.sp, letterSpacing = (-2).sp)
-            Text("Studio-grade portraits, on your phone.", color = Muted, fontSize = 15.sp)
-            Spacer(Modifier.height(24.dp))
+            resume?.let { go ->
+                Text("Continue last edit", Modifier.padding(bottom = 12.dp).clip(CircleShape).background(Color.White.copy(alpha = .14f))
+                    .clickable { go() }.padding(20.dp, 12.dp), color = Ink)
+            }
             Row(
                 Modifier.fillMaxWidth().clip(CircleShape).background(Ink)
                     .clickable { picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }

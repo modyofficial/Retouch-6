@@ -20,6 +20,8 @@ jobs:
 
       - name: Setup Android SDK
         uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
 
       - name: Install NDK & CMake
         run: |
@@ -32,29 +34,61 @@ jobs:
           curl -fSL -o app/src/main/assets/models/face_landmarker.task \
             "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task" || true
 
+          curl -fSL -o app/src/main/assets/models/hand_landmarker.task \
+            "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task"
+
           echo "2/4 Downloading BiSeNet Face Parsing ONNX..."
           curl -fSL -o app/src/main/assets/models/bisenet_face_parsing.onnx \
-            "https://github.com/Yakhyo/face-parsing/releases/download/v0.0.1/resnet34.onnx" || true
+            "https://github.com/Yakhyo/face-parsing/releases/download/weights/resnet34.onnx"
 
           echo "3/4 Downloading Depth Anything V2 Small ONNX..."
-          curl -fSL -o app/src/main/assets/models/depth_anything_v2.onnx \
-            "https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/main/onnx/model_quantized.onnx" || true
-
-          echo "4/4 Downloading MODNet portrait matting (Apache-2.0)..."
+          curl -fSL -o app/src/main/assets/models/depth_fp32.onnx \
+            "https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/main/onnx/model.onnx"
+          curl -fSL -o app/src/main/assets/models/ormbg.onnx \
+            "https://huggingface.co/onnx-community/ormbg-ONNX/resolve/main/onnx/model_fp16.onnx"
           curl -fSL -o app/src/main/assets/models/modnet.onnx \
             "https://huggingface.co/Xenova/modnet/resolve/main/onnx/model.onnx"
 
+          for n in smooth-512 blemish-768; do
+            curl -fSL -o app/src/main/assets/models/skin_${n%-*}.tflite.gz \
+              "https://huggingface.co/ellyxeo/skin-retouch-gpu/resolve/main/skin-$n-gpu.tflite.gz"
+            gunzip -f app/src/main/assets/models/skin_${n%-*}.tflite.gz
+          done
           ls -lh app/src/main/assets/models/
 
-      - name: Generate Gradle Wrapper if missing
+      - name: Download film LUTs (RawTherapee collection, CC BY-SA 4.0)
         run: |
-          if [ ! -f ./gradlew ]; then
-            gradle wrapper --gradle-version 8.7
-          fi
-          chmod +x ./gradlew
+          curl -fSL -o hc.zip https://rawtherapee.com/shared/HaldCLUT.zip
+          unzip -q hc.zip -d hc
+          L=app/src/main/assets/luts
+          mkdir -p $L
+          pick() {
+            f=$(find hc -iname "$2.png" | head -n1)
+            [ -n "$f" ] || f=$(find hc -iname "$2*.png" | grep -v '[+-]\.png' | sort | awk 'NR==1')
+            if [ -n "$f" ]; then cp "$f" "$L/$1.png"; else echo "::warning::missing $2"; fi
+          }
+          pick portra160 "Kodak Portra 160"
+          pick portra400 "Kodak Portra 400"
+          pick portra800 "Kodak Portra 800"
+          pick pro400h "Fuji*400H"
+          pick astia "Fuji Astia 100"
+          pick provia "Fuji Provia 100"
+          pick velvia "Fuji Velvia 50"
+          pick ektar "Kodak Ektar 100"
+          pick kodachrome "Kodak Kodachrome 64"
+          pick superia "Fuji Superia 400"
+          pick hp5 "Ilford HP*5"
+          pick trix "Kodak TRI-X 400"
+          pick acros "Fuji*Acros 100"
+          ls -lh $L
+
+      - name: Setup Gradle 8.7
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
 
       - name: Build Debug APK
-        run: ./gradlew assembleDebug --stacktrace
+        run: gradle assembleDebug --stacktrace
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4

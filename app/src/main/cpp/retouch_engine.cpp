@@ -298,3 +298,42 @@ Java_com_mix_retouch_core_NativeRetouchEngine_nativeApplyHairTone(
     AndroidBitmap_unlockPixels(env, bitmap);
 }
 }
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_mix_retouch_core_NativeRetouchEngine_nativeLensBlur(JNIEnv* env, jobject, jobject bmp, jbyteArray depth, jbyteArray brush, jint bw, jint bh, jfloatArray prm) {
+    AndroidBitmapInfo info; void* px = nullptr;
+    if (!depth || AndroidBitmap_getInfo(env, bmp, &info) < 0 || AndroidBitmap_lockPixels(env, bmp, &px) < 0) return;
+    jbyte* d = env->GetByteArrayElements(depth, nullptr);
+    jbyte* b = brush ? env->GetByteArrayElements(brush, nullptr) : nullptr;
+    float p[6]; env->GetFloatArrayRegion(prm, 0, 6, p);
+    lensBlurPro((uint32_t*)px, info.width, info.height, (const uint8_t*)d, (const uint8_t*)b, bw, bh, p);
+    env->ReleaseByteArrayElements(depth, d, JNI_ABORT);
+    if (b) env->ReleaseByteArrayElements(brush, b, JNI_ABORT);
+    AndroidBitmap_unlockPixels(env, bmp);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_mix_retouch_core_NativeRetouchEngine_nativeProRetouch(JNIEnv* env, jobject, jobject bmp, jbyteArray a, jbyteArray b, jbyteArray c, jbyteArray d, jbyteArray e, jbyteArray f, jfloatArray prm) {
+    AndroidBitmapInfo info; void* px = nullptr;
+    if (AndroidBitmap_getInfo(env, bmp, &info) < 0 || AndroidBitmap_lockPixels(env, bmp, &px) < 0) return;
+    jbyteArray arr[6] = {a, b, c, d, e, f}; jbyte* m[6];
+    for (int i = 0; i < 6; i++) m[i] = arr[i] ? env->GetByteArrayElements(arr[i], nullptr) : nullptr;
+    float p[6]; env->GetFloatArrayRegion(prm, 0, 6, p);
+    proRetouch((uint32_t*)px, info.width, info.height, (uint8_t*)m[0], (uint8_t*)m[1], (uint8_t*)m[2], (uint8_t*)m[3], (uint8_t*)m[4], (uint8_t*)m[5], p);
+    for (int i = 0; i < 6; i++) if (m[i]) env->ReleaseByteArrayElements(arr[i], m[i], JNI_ABORT);
+    AndroidBitmap_unlockPixels(env, bmp);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_mix_retouch_core_NativeRetouchEngine_nativeGrade(JNIEnv* env, jobject, jobject bmp, jobject lutBmp, jfloat mix, jfloatArray prm) {
+    AndroidBitmapInfo info, li; void* px = nullptr; void* lut = nullptr; int n = 0;
+    if (AndroidBitmap_getInfo(env, bmp, &info) < 0 || AndroidBitmap_lockPixels(env, bmp, &px) < 0) return;
+    if (lutBmp && AndroidBitmap_getInfo(env, lutBmp, &li) >= 0 && li.format == ANDROID_BITMAP_FORMAT_RGBA_8888) {
+        n = (int)(std::cbrt((double)li.width * li.height) + 0.5);
+        if (AndroidBitmap_lockPixels(env, lutBmp, &lut) < 0) lut = nullptr;
+    }
+    float p[11]; env->GetFloatArrayRegion(prm, 0, 11, p);
+    grade((uint32_t*)px, info.width, info.height, (const uint32_t*)lut, n, mix, p);
+    if (lut) AndroidBitmap_unlockPixels(env, lutBmp);
+    AndroidBitmap_unlockPixels(env, bmp);
+}

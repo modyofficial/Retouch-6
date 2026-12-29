@@ -7,6 +7,7 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.compose.animation.Crossfade
 import androidx.compose.runtime.*
+import com.mix.retouch.core.Session
 import com.mix.retouch.ui.RetouchTheme
 import com.mix.retouch.ui.editor.EditorScreen
 import com.mix.retouch.ui.gallery.GalleryScreen
@@ -18,13 +19,18 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge(SystemBarStyle.dark(0), SystemBarStyle.dark(0))
         setContent {
             RetouchTheme {
-                var screen by remember { mutableStateOf("splash") }
-                var uri by remember { mutableStateOf<Uri?>(null) }
+                val prefs = remember { getSharedPreferences("session", MODE_PRIVATE) }
+                var uri by remember { mutableStateOf<Uri?>(Session.current(this)) }
+                var screen by remember { mutableStateOf(if (prefs.getBoolean("open", false) && uri != null) "editor" else "splash") }
+                LaunchedEffect(screen) { if (screen != "splash") prefs.edit().putBoolean("open", screen == "editor").apply() }
                 BackHandler(screen == "editor") { screen = "gallery" }
+                BackHandler(screen == "gallery") { moveTaskToBack(true) }
                 Crossfade(screen, label = "screen") { s ->
                     when (s) {
                         "splash" -> SplashScreen { screen = "gallery" }
-                        "gallery" -> GalleryScreen { uri = it; screen = "editor" }
+                        "gallery" -> GalleryScreen(resume = uri?.let { { screen = "editor" } }) { picked ->
+                            Session.start(this@MainActivity, picked)?.let { uri = it; screen = "editor" }
+                        }
                         else -> uri?.let { EditorScreen(it) { screen = "gallery" } }
                     }
                 }

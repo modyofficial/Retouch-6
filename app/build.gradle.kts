@@ -4,6 +4,7 @@ plugins {
 }
 
 android {
+    androidResources { noCompress += "onnx" }
     namespace = "com.mix.retouch"
     compileSdk = 34
     ndkVersion = "26.1.10909125"
@@ -68,12 +69,14 @@ dependencies {
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.animation:animation")
+    implementation("org.tensorflow:tensorflow-lite:2.16.1")
     implementation("dev.chrisbanes.haze:haze:0.7.1")
     implementation("com.composables:icons-lucide:1.0.0")
     implementation("androidx.compose.ui:ui-tooling-preview")
     implementation("androidx.activity:activity-compose:1.9.0")
     implementation("androidx.navigation:navigation-compose:2.7.7")
     implementation("io.coil-kt:coil-compose:2.6.0")
+    implementation("androidx.media3:media3-exoplayer:1.3.1")
 
     // On-Device Heavy AI Inference (0$ Cost)
     implementation("com.google.mediapipe:tasks-vision:0.10.14")
